@@ -118,9 +118,7 @@ function handleTerminationSubmit_(e) {
       const clientSent = terminateRow_(trackerSheet, match.rowNum, r);   // 05 RenewalSync
       const vendorSent = sendVendorNotificationEmail([], [r]);          // 04 RenewalReminders
 
-      status = 'Terminated — ' +
-        (clientSent ? 'client confirmation sent' : 'client confirmation FAILED, send manually') + ', ' +
-        (vendorSent ? 'AstriCloud notified' : 'AstriCloud notice FAILED, notify manually');
+      status = 'Terminated — ' + terminationOutcome_(clientSent, vendorSent);
     }
   } else if (!match.row && isInArchived_(ss, req)) {
     status = 'NEEDS REVIEW — pilot number is already in ARCHIVED, nothing changed';
@@ -178,8 +176,9 @@ function matchTerminationRequest_(data, req) {
   }
 
   const i = rows[0];
-  const registered = normEmail_(data[i][C.COMPANY_EMAIL - 1]);
-  if (!email || email !== registered) {
+  // The Company Email cell can hold several addresses ("a@x.com, b@x.com").
+  const registered = normEmail_(data[i][C.COMPANY_EMAIL - 1]).split(/[,;\s]+/);
+  if (!email || registered.indexOf(email) === -1) {
     return { ok: false, rowNum: i + 1, row: data[i],
              status: 'NEEDS REVIEW — email does not match the registered Company Email, nothing changed' };
   }
@@ -244,10 +243,61 @@ function getTerminationReasons_() {
 function terminationReasonFor_(reasons, pilotNumber, contractEnd) {
   const r = reasons[normPilot_(pilotNumber)];
   if (!r || !r.reason) return '';
-  if (!r.at || isNaN(r.at.getTime()) || !contractEnd) return '';
+  return inCurrentCycle_(r.at, contractEnd) ? r.reason : '';
+}
+
+/** True if `at` falls in the 12-month contract cycle ending on contractEnd. */
+function inCurrentCycle_(at, contractEnd) {
+  if (!at || isNaN(at.getTime()) || !contractEnd) return false;
   const end = new Date(contractEnd);
   const cycleStart = new Date(end.getFullYear() - 1, end.getMonth(), end.getDate() + 1);
-  return r.at >= cycleStart ? r.reason : '';
+  return at >= cycleStart;
+}
+
+/** "client confirmation sent, AstriCloud notified" (or what failed). */
+function terminationOutcome_(clientSent, vendorSent) {
+  const client = clientSent === true  ? 'client confirmation sent'
+               : clientSent === false ? 'client confirmation FAILED, send manually'
+               :                        'no client email on file';
+  return client + ', ' + (vendorSent ? 'AstriCloud notified' : 'AstriCloud notice FAILED, notify manually');
+}
+
+/**
+ * After [04] Sync terminates companies, update their NEEDS REVIEW requests in
+ * "Termination Requests" (matched company, submitted this contract cycle) so
+ * the tab shows the outcome. Rows with any other status are left alone.
+ * @param {Array<{pilotNumber, companyName, currentEndDate:Date, clientSent:boolean|null}>} terminated
+ */
+function markReviewedRequestsTerminated_(terminated, vendorSent) {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(TERMINATION.SHEET);
+  if (!sheet || sheet.getLastRow() < 2 || !terminated.length) return;
+
+  const data = sheet.getDataRange().getValues();
+  const headers = data[0].map(h => (h || '').toString().trim());
+  const pilotCol  = headers.indexOf(TERMINATION.Q.PILOT_NUMBER);
+  const statusCol = headers.indexOf(TERMINATION.STATUS_HEADERS[0]);
+  const matchCol  = headers.indexOf(TERMINATION.STATUS_HEADERS[1]);
+  const timeCol   = headers.indexOf('Timestamp');
+  if (pilotCol < 0 || statusCol < 0 || matchCol < 0 || timeCol < 0) return;
+
+  const byPilot = {};
+  terminated.forEach(t => { byPilot[normPilot_(t.pilotNumber)] = t; });
+
+  for (let i = 1; i < data.length; i++) {
+    const t = byPilot[normPilot_(data[i][pilotCol])];
+    if (!t) continue;
+    if ((data[i][statusCol] || '').toString().indexOf('NEEDS REVIEW') !== 0) continue;
+    if ((data[i][matchCol] || '').toString().trim() === '') continue;
+    const at = data[i][timeCol] ? new Date(data[i][timeCol]) : null;
+    if (!inCurrentCycle_(at, t.currentEndDate)) continue;
+
+    writeTerminationStatus_(sheet, i + 1, [
+      'Terminated via [04] Sync (approved by Ops) — ' + terminationOutcome_(t.clientSent, vendorSent),
+      t.companyName,
+      t.currentEndDate,
+      new Date()
+    ]);
+  }
 }
 
 // Compare phone numbers by digits only: ignores spaces, dashes, dots, brackets,
@@ -281,9 +331,8 @@ function writeTerminationStatus_(sheet, rowNum, values) {
 
   // Highlight rows that need a person to look at them
   const s = String(values[0]);
-  if (s.indexOf('NEEDS REVIEW') === 0 || s.indexOf('FAILED') !== -1) {
-    sheet.getRange(rowNum, 1, 1, sheet.getLastColumn()).setBackground('#FCE8E6');
-  }
+  const flagged = s.indexOf('NEEDS REVIEW') === 0 || s.indexOf('FAILED') !== -1;
+  sheet.getRange(rowNum, 1, 1, sheet.getLastColumn()).setBackground(flagged ? '#FCE8E6' : null);
 }
 
 /** Email Ops about a new termination request. Throws on failure (→ notifyError_). */

@@ -97,6 +97,7 @@ function syncRenewals() {
 
   for (const r of toTerminate) {
     const clientSent = terminateRow_(trackerSheet, r.rowIdx + 1, r);
+    r.clientSent = clientSent;   // for markReviewedRequestsTerminated_ below
     if (clientSent === true) emailsSent++;
     if (clientSent === false) emailsFailed.push(`${r.companyName} (${r.companyEmail}) — termination`);
     terminatedCompanies.push(r.companyName);
@@ -127,6 +128,14 @@ function syncRenewals() {
 
   // ── Vendor notification ────────────────────────────────────────────────────
   const vendorSent = sendVendorNotificationEmail(toRenew, toTerminate);
+
+  // Close out NEEDS REVIEW termination requests that Ops approved by setting
+  // "Not Renewing". TRACKER and emails are already done, so never throw here.
+  try {
+    markReviewedRequestsTerminated_(toTerminate, vendorSent);   // 11 TerminationForm
+  } catch (err) {
+    notifyError_('Sync: updating Termination Requests status', err);
+  }
 
   // ── Summary alert ──────────────────────────────────────────────────────────
   const parts = [];
